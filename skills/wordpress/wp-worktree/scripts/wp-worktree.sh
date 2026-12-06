@@ -208,7 +208,14 @@ setup_database() {
 
     if [ "${db_mode}" = "clone" ]; then
         log_info "Cloning tables and data from [${source_db}] to [${target_db}]..."
-        mysqldump "${mysql_auth[@]}" --single-transaction --quick "${source_db}" | mysql "${mysql_auth[@]}" "${target_db}"
+        local dump_opts=(--single-transaction --quick)
+        # MySQL with GTIDs on adds SET @@GLOBAL.GTID_PURGED to the dump, which
+        # fails when imported into the same server. MariaDB lacks the option.
+        # (No grep -q: an early exit would SIGPIPE mysqldump under pipefail.)
+        if mysqldump --help 2>/dev/null | grep -- '--set-gtid-purged' >/dev/null; then
+            dump_opts+=(--set-gtid-purged=OFF)
+        fi
+        mysqldump "${mysql_auth[@]}" "${dump_opts[@]}" "${source_db}" | mysql "${mysql_auth[@]}" "${target_db}"
         log_success "Database cloned successfully."
     elif [ "${db_mode}" = "empty" ]; then
         log_info "Empty database [${target_db}] created."
@@ -242,30 +249,41 @@ build_ephemeral_site() {
 
     log_info "Constructing isolated WordPress core environment at ${ephemeral_dir}..."
 
-    # 1. Symlink core WordPress root files (index.php, wp-load.php, wp-login.php, etc.)
+    # 1. COPY (never symlink) the WordPress root PHP files and wp-admin.
+    #    PHP resolves symlinks in __FILE__/__DIR__. A symlinked wp-load.php sets
+    #    ABSPATH to the parent install and loads the parent's wp-config.php, so
+    #    every web request to the worktree domain would use the PARENT database.
+    #    index.php, wp-login.php & co. find wp-load.php via __DIR__, and every
+    #    wp-admin entry point via dirname(__DIR__), so both must be real files.
+    #    Existing paths are removed first so a copy never writes through an old
+    #    symlink into the parent install.
     for file in "${WP_ROOT}"/*.php; do
         if [ -f "${file}" ]; then
             local fname
             fname="$(basename "${file}")"
             if [ "${fname}" != "wp-config.php" ]; then
-                ln -sf "${file}" "${ephemeral_dir}/${fname}"
+                rm -f "${ephemeral_dir}/${fname}"
+                cp "${file}" "${ephemeral_dir}/${fname}"
             fi
         fi
     done
+    rm -rf "${ephemeral_dir}/wp-admin"
+    cp -R "${WP_ROOT}/wp-admin" "${ephemeral_dir}/wp-admin"
 
-    # 2. Symlink core admin and includes directories
-    ln -sf "${WP_ROOT}/wp-admin" "${ephemeral_dir}/wp-admin"
-    ln -sf "${WP_ROOT}/wp-includes" "${ephemeral_dir}/wp-includes"
+    # 2. Share wp-includes: it is always loaded through ABSPATH and never
+    #    locates wp-config.php itself (only legacy multisite ms-files.php does).
+    #    -n replaces an existing link instead of creating one inside its target.
+    ln -sfn "${WP_ROOT}/wp-includes" "${ephemeral_dir}/wp-includes"
 
     # 3. Create isolated wp-content structure
     mkdir -p "${ephemeral_dir}/wp-content"
-    
+
     # Symlink uploads, themes, languages
     if [ -d "${WP_ROOT}/wp-content/uploads" ]; then
-        ln -sf "${WP_ROOT}/wp-content/uploads" "${ephemeral_dir}/wp-content/uploads"
+        ln -sfn "${WP_ROOT}/wp-content/uploads" "${ephemeral_dir}/wp-content/uploads"
     fi
     if [ -d "${WP_ROOT}/wp-content/languages" ]; then
-        ln -sf "${WP_ROOT}/wp-content/languages" "${ephemeral_dir}/wp-content/languages"
+        ln -sfn "${WP_ROOT}/wp-content/languages" "${ephemeral_dir}/wp-content/languages"
     fi
 
     # Handle themes
@@ -273,12 +291,12 @@ build_ephemeral_site() {
         mkdir -p "${ephemeral_dir}/wp-content/themes"
         for t in "${WP_ROOT}/wp-content/themes"/*; do
             if [ -d "${t}" ] && [ "$(basename "${t}")" != "${TARGET_SLUG}" ]; then
-                ln -sf "${t}" "${ephemeral_dir}/wp-content/themes/$(basename "${t}")"
+                ln -sfn "${t}" "${ephemeral_dir}/wp-content/themes/$(basename "${t}")"
             fi
         done
         ln -sfn "${worktree_dir}" "${ephemeral_dir}/wp-content/themes/${TARGET_SLUG}"
     else
-        ln -sf "${WP_ROOT}/wp-content/themes" "${ephemeral_dir}/wp-content/themes"
+        ln -sfn "${WP_ROOT}/wp-content/themes" "${ephemeral_dir}/wp-content/themes"
     fi
 
     # Handle plugins
@@ -288,7 +306,7 @@ build_ephemeral_site() {
             local pname
             pname="$(basename "${p}")"
             if [ "${pname}" != "${TARGET_SLUG}" ]; then
-                ln -sf "${p}" "${ephemeral_dir}/wp-content/plugins/${pname}"
+                ln -sfn "${p}" "${ephemeral_dir}/wp-content/plugins/${pname}"
             fi
         fi
     done
@@ -384,6 +402,125 @@ wire_herd_site() {
         log_info "Isolating PHP version [${php_ver}] to match parent..."
         (cd "${site_path}" && herd isolate "${php_ver}" || true)
     fi
+}
+
+# ------------------------------------------------------------------------------
+# Isolation Health Check: prove web requests use the worktree's own database
+# ------------------------------------------------------------------------------
+# Writes a unique token into the worktree database with WP-CLI, then fetches a
+# throwaway SHORTINIT probe over HTTPS that reports ABSPATH, the database the
+# request is connected to, and the token it reads back. Any mismatch means the
+# domain is wired to another install. The probe file and token are always
+# removed. In shared mode the database IS the parent's, so no token is written.
+verify_db_isolation() {
+    local site_path="$1"
+    local domain="$2"
+    local expected_db="$3"
+    local db_mode="$4"
+
+    log_info "Checking DB isolation over HTTPS (https://${domain})..."
+
+    # wp-admin entry points load dirname(__DIR__)/wp-load.php, a path the probe
+    # below does not take, so check that they are real files, not symlinks.
+    if [ -L "${site_path}/wp-admin" ] || [ -L "${site_path}/wp-admin/admin.php" ] || [ -L "${site_path}/wp-load.php" ]; then
+        log_error "DB isolation check FAILED: wp-admin or wp-load.php in ${site_path} is a symlink into the parent install, so web requests load the parent's wp-config.php and database."
+        log_error "Rebuild the site folder by re-running 'wp-worktree setup' in the worktree (with --db=clone this also re-clones the database)."
+        return 1
+    fi
+
+    local real_site
+    real_site="$(cd "${site_path}" && pwd -P)" || return 1
+
+    local token probe_name probe_file
+    token="wpwt-$(date +%s)-${RANDOM}${RANDOM}"
+    probe_name="wp-worktree-probe-${token}.php"
+    probe_file="${site_path}/${probe_name}"
+    local option_name="_wp_worktree_probe"
+    local expected_token=""
+
+    if [ "${db_mode}" != "shared" ]; then
+        if wp option update "${option_name}" "${token}" --autoload=no --path="${site_path}" --skip-plugins --skip-themes --quiet >/dev/null 2>&1; then
+            expected_token="${token}"
+        elif [ "${db_mode}" = "clone" ]; then
+            log_error "DB isolation check FAILED: could not write a probe option to [${expected_db}] with WP-CLI."
+            return 1
+        fi
+        # --db=empty: WordPress is not installed yet, so only ABSPATH and the
+        # connected database are compared.
+    fi
+
+    trap 'rm -f "${probe_file}"; exit 130' INT TERM
+    cat > "${probe_file}" <<'PHP'
+<?php
+// Temporary wp-worktree isolation probe. wp-worktree deletes it after the check.
+ob_start();
+define( 'SHORTINIT', true );
+require __DIR__ . '/wp-load.php';
+global $wpdb;
+$wpdb->suppress_errors( true );
+$wpworktree_probe = array(
+	'abspath'  => ABSPATH,
+	'database' => $wpdb->get_var( 'SELECT DATABASE()' ),
+	'token'    => $wpdb->get_var( $wpdb->prepare( "SELECT option_value FROM {$wpdb->options} WHERE option_name = %s", '_wp_worktree_probe' ) ),
+);
+while ( ob_get_level() ) {
+	ob_end_clean();
+}
+header( 'Content-Type: application/json' );
+header( 'Cache-Control: no-store' );
+echo json_encode( $wpworktree_probe );
+PHP
+
+    # Retry briefly: Herd may still be reloading nginx right after link/secure.
+    local response="" code="" attempt
+    for attempt in 1 2 3 4 5 6 7 8 9 10; do
+        response="$(curl -sk --max-time 20 -w '\n%{http_code}' "https://${domain}/${probe_name}" 2>/dev/null || true)"
+        code="${response##*$'\n'}"
+        if [ "${code}" = "200" ]; then
+            break
+        fi
+        sleep 1
+    done
+
+    rm -f "${probe_file}"
+    trap - INT TERM
+    if [ -n "${expected_token}" ]; then
+        wp option delete "${option_name}" --path="${site_path}" --skip-plugins --skip-themes --quiet >/dev/null 2>&1 || true
+    fi
+
+    if [ "${code}" != "200" ]; then
+        log_error "DB isolation check FAILED: the probe request to https://${domain}/ returned HTTP ${code:-000} after ${attempt} attempts."
+        return 1
+    fi
+
+    local verdict
+    if ! verdict="$(printf '%s' "${response%$'\n'*}" | php -r '
+        $r = json_decode(stream_get_contents(STDIN), true);
+        if (!is_array($r)) {
+            echo "the probe did not return JSON";
+            exit(1);
+        }
+        $errors = [];
+        if (($r["abspath"] ?? "") !== $argv[1]) {
+            $errors[] = "ABSPATH is " . ($r["abspath"] ?? "unknown") . " (expected " . $argv[1] . ")";
+        }
+        if (($r["database"] ?? "") !== $argv[2]) {
+            $errors[] = "the request used database " . ($r["database"] ?? "none") . " (expected " . $argv[2] . ")";
+        }
+        if ($argv[3] !== "" && ($r["token"] ?? "") !== $argv[3]) {
+            $errors[] = "the token WP-CLI wrote to " . $argv[2] . " was not visible over HTTP";
+        }
+        if ($errors) {
+            echo implode("; ", $errors);
+            exit(1);
+        }
+        echo "web requests use database " . $r["database"] . ($argv[3] !== "" ? " (WP-CLI token read back over HTTP)" : "") . ", ABSPATH " . $r["abspath"];
+    ' "${real_site}/" "${expected_db}" "${expected_token}")"; then
+        log_error "DB isolation check FAILED: ${verdict}"
+        return 1
+    fi
+
+    log_success "DB isolation verified: ${verdict}"
 }
 
 # ------------------------------------------------------------------------------
@@ -534,6 +671,13 @@ cmd_setup() {
 
     wire_worktree_environment "${CURRENT_GIT_ROOT}" "${ephemeral_dir}" "${metadata_json}"
     save_to_registry "${metadata_json}"
+
+    # 6. Prove that web requests to the domain use this worktree's database
+    if ! verify_db_isolation "${ephemeral_dir}" "${domain}" "${target_db}" "${db_mode}"; then
+        log_error "Do NOT use https://${domain}: its web requests may read or write another install's database."
+        log_error "Fix the cause above, or tear it down with: wp-worktree remove ${clean_name}"
+        exit 1
+    fi
 
     printf "\n"
     log_success "WordPress worktree environment ready!"
@@ -690,6 +834,22 @@ cmd_status() {
         echo "  Site Path:     " . $meta["site_path"] . "\n";
         echo "  Worktree Path: " . $meta["worktree_path"] . "\n";
         echo "  Database:      " . $meta["db_name"] . " (" . $meta["db_mode"] . ")\n";
+    ' "${meta_file}"
+
+    # Prove isolation before sending a full WordPress request to the domain:
+    # a mis-wired site would run that request against another database.
+    local site_path domain db_name db_mode
+    site_path="$(php -r 'echo json_decode(file_get_contents($argv[1]), true)["site_path"] ?? "";' "${meta_file}")"
+    domain="$(php -r 'echo json_decode(file_get_contents($argv[1]), true)["domain"] ?? "";' "${meta_file}")"
+    db_name="$(php -r 'echo json_decode(file_get_contents($argv[1]), true)["db_name"] ?? "";' "${meta_file}")"
+    db_mode="$(php -r 'echo json_decode(file_get_contents($argv[1]), true)["db_mode"] ?? "";' "${meta_file}")"
+    if ! verify_db_isolation "${site_path}" "${domain}" "${db_name}" "${db_mode}"; then
+        log_error "Do NOT use https://${domain} until this is fixed: its web requests may read or write another install's database."
+        return 1
+    fi
+
+    php -r '
+        $meta = json_decode(file_get_contents($argv[1]), true);
 
         // Check HTTP response
         $ch = curl_init($meta["url"]);
@@ -801,7 +961,7 @@ show_help() {
     printf "  %bsetup%b             Adopt the current directory (or Claude .claude/worktrees/*) as a worktree\n" "${CYAN}" "${NC}"
     printf "  %blist%b              List all active WordPress worktree sites, domains, and databases\n" "${CYAN}" "${NC}"
     printf "  %burl [name]%b        Print the active https:// URL of the worktree\n" "${CYAN}" "${NC}"
-    printf "  %bstatus [name]%b     Check HTTP health and connectivity of the worktree\n" "${CYAN}" "${NC}"
+    printf "  %bstatus [name]%b     Check DB isolation and HTTP health of the worktree\n" "${CYAN}" "${NC}"
     printf "  %bremove [name]%b     Tear down Herd link, drop database clone, and clean up\n" "${CYAN}" "${NC}"
     printf "  %bhelp%b              Show this help message\n\n" "${CYAN}" "${NC}"
     printf "%bOPTIONS:%b\n" "${BOLD}" "${NC}"

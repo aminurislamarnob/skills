@@ -54,7 +54,7 @@ To instruct Claude Code to automatically configure its environment when inside a
 ## WordPress Worktree Environments
 When working in a git worktree or running with `--worktree`:
 1. Run `wp-worktree setup` at the beginning of the session.
-2. Verify the site is online with `wp-worktree status`.
+2. Verify the site is online and isolated with `wp-worktree status` (it fails if web requests to the domain would use another database).
 3. Use the reported URL for testing changes or browser previews.
 4. Run `wp` commands normally from within the worktree directory.
 ```
