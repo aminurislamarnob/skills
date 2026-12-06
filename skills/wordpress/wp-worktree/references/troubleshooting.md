@@ -37,6 +37,18 @@
 - **Cause**: Web requests to the worktree domain are not using the worktree's `wp-config.php`. Usually the site folder was built by an older `wp-worktree` that symlinked `wp-load.php`, the other root PHP files and `wp-admin`; PHP resolves symlinks in `__DIR__`, so those requests loaded the parent's `wp-config.php` and wrote logins, sessions and test data into the parent database. Other causes: the probe request did not return HTTP 200 (Herd down, PHP fatal), or WP-CLI could not write the probe token.
 - **Fix**: Stop using the domain. Re-run `wp-worktree setup` in the worktree to rebuild the site folder with copied loader files (with `--db=clone` this also re-clones the database), or `wp-worktree remove <name>` and create it again. Confirm with `wp-worktree status`. See [Database Isolation](architecture.md#database-isolation).
 
+### After updating WordPress core on the parent site
+
+The worktree's root PHP files and `wp-admin` are copies, while `wp-includes` is shared. After a core update on the parent, the copies are one version behind the shared `wp-includes` (expect admin errors or a "database update required" screen). Refresh just those files; the worktree database is left as it is:
+
+```bash
+PARENT=/path/to/parent/wordpress   # the parent install's root
+SITE=$(php -r 'echo json_decode(file_get_contents(".worktree-meta.json"), true)["site_path"];')   # run inside the worktree
+for f in "$PARENT"/*.php; do [ "$(basename "$f")" = wp-config.php ] || cp "$f" "$SITE/"; done
+rm -rf "$SITE/wp-admin" && cp -R "$PARENT/wp-admin" "$SITE/wp-admin"
+wp core update-db && wp-worktree status
+```
+
 ## 5. Fatal Error: `vendor/autoload.php` (or built assets) missing on the worktree domain
 
 - **Cause**: The domain runs the worktree's own checkout, and a fresh worktree has none of the files the repo gitignores (Composer `vendor/`, `node_modules/`, built JS/CSS).
