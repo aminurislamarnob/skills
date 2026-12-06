@@ -12,7 +12,7 @@ Or, as part of the Claude Code plugin: `/plugin install aiarnob-skills@aminurisl
 
 `wp-worktree` gives every git worktree its own working WordPress site on Laravel Herd: a trusted HTTPS domain at `https://<site>--<worktree>.test`, a cloned database, and a `wp-cli.local.yml` so plain `wp` commands target that site without `--path`.
 
-A worktree's database is a clone, so a migration, a WooCommerce update, or a destructive test on one branch never touches the parent site or another agent's branch. It works whether the repo is a plugin or theme nested inside a WordPress install, or a whole site.
+A worktree's database is a clone, so a migration, a WooCommerce update, or a destructive test on one branch never touches the parent site or another agent's branch. Browser requests to the worktree domain (front end, login, wp-admin, REST) and WP-CLI both run against that clone and the worktree's own code, and the site is only handed over once a check over HTTPS proves it: setup fails loudly otherwise, and `wp-worktree status` re-checks it any time. It works whether the repo is a plugin or theme nested inside a WordPress install, or a whole site.
 
 ## When to reach for it
 
